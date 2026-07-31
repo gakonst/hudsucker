@@ -35,7 +35,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
+use tokio::{io::AsyncReadExt, net::TcpStream, sync::OwnedSemaphorePermit, task::JoinHandle};
 use tokio_graceful::ShutdownGuard;
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
@@ -115,6 +115,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub websocket_handler: W,
     pub websocket_connector: Option<Connector>,
     pub client_addr: SocketAddr,
+    pub connection_permit: Option<Arc<OwnedSemaphorePermit>>,
     pub shutdown_guard: ShutdownGuard,
     pub tunnel_unrecognized_connect: bool,
     pub connect_setup_timeout: Option<Duration>,
@@ -135,6 +136,7 @@ where
             websocket_handler: self.websocket_handler.clone(),
             websocket_connector: self.websocket_connector.clone(),
             client_addr: self.client_addr,
+            connection_permit: self.connection_permit.clone(),
             shutdown_guard: self.shutdown_guard.clone(),
             tunnel_unrecognized_connect: self.tunnel_unrecognized_connect,
             connect_setup_timeout: self.connect_setup_timeout,
@@ -528,6 +530,8 @@ where
 
         let server_to_client_guard = self.shutdown_guard.clone();
         let client_to_server_guard = self.shutdown_guard.clone();
+        let server_to_client_permit = self.connection_permit.clone();
+        let client_to_server_permit = self.connection_permit.clone();
 
         let InternalProxy {
             websocket_handler, ..
@@ -535,6 +539,7 @@ where
 
         spawn_message_forwarder(
             server_to_client_guard,
+            server_to_client_permit,
             server_stream,
             client_sink,
             websocket_handler.clone(),
@@ -546,6 +551,7 @@ where
 
         spawn_message_forwarder(
             client_to_server_guard,
+            client_to_server_permit,
             client_stream,
             server_sink,
             websocket_handler,
@@ -594,13 +600,17 @@ where
 
 fn spawn_message_forwarder(
     shutdown_guard: ShutdownGuard,
+    connection_permit: Option<Arc<OwnedSemaphorePermit>>,
     stream: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin + Send + 'static,
     sink: impl Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
     handler: impl WebSocketHandler,
     ctx: WebSocketContext,
 ) {
     let span = info_span!("message_forwarder", context = ?ctx);
-    let fut = handler.handle_websocket(ctx, stream, sink);
+    let fut = async move {
+        let _connection_permit = connection_permit;
+        handler.handle_websocket(ctx, stream, sink).await;
+    };
     spawn_with_trace(shutdown_guard, fut, span);
 }
 
@@ -642,6 +652,7 @@ mod tests {
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
+            connection_permit: None,
             shutdown_guard: tokio_graceful::Shutdown::no_signal().guard(),
             tunnel_unrecognized_connect: true,
             connect_setup_timeout: None,

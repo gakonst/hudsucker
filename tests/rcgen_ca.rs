@@ -10,6 +10,7 @@ use hudsucker::{
     rustls::crypto::aws_lc_rs,
 };
 use std::{
+    num::NonZeroUsize,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -139,6 +140,74 @@ async fn graceful_shutdown_closes_a_detached_connect_tunnel() {
     let mut byte = [0_u8; 1];
     assert_eq!(client.read(&mut byte).await.unwrap(), 0);
     assert_eq!(remote.read(&mut byte).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn connect_tunnel_retains_its_connection_limit_permit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_address = remote_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let proxy = Proxy::builder()
+        .with_listener(listener)
+        .with_ca(build_ca())
+        .with_http_connector(common::http_connector())
+        .with_max_concurrent_connections(NonZeroUsize::new(1).unwrap())
+        .with_graceful_shutdown(async move {
+            shutdown_rx.await.unwrap_or_default();
+        })
+        .build()
+        .unwrap();
+    let proxy_task = tokio::spawn(proxy.start());
+
+    let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+    first
+        .write_all(
+            format!("CONNECT {remote_address} HTTP/1.1\r\nHost: {remote_address}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut first_head = Vec::new();
+    while !first_head.ends_with(b"\r\n\r\n") {
+        first_head.push(first.read_u8().await.unwrap());
+    }
+    first.write_all(b"PING").await.unwrap();
+    let (mut first_remote, _) = remote_listener.accept().await.unwrap();
+    let mut ping = [0_u8; 4];
+    first_remote.read_exact(&mut ping).await.unwrap();
+
+    let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+    second
+        .write_all(
+            format!("CONNECT {remote_address} HTTP/1.1\r\nHost: {remote_address}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), second.read_u8())
+            .await
+            .is_err(),
+        "a live CONNECT tunnel must retain its accepted-connection permit"
+    );
+
+    drop(first);
+    drop(first_remote);
+    let mut second_head = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !second_head.ends_with(b"\r\n\r\n") {
+            second_head.push(second.read_u8().await.unwrap());
+        }
+    })
+    .await
+    .expect("the next queued connection must start after the tunnel closes");
+    assert!(second_head.starts_with(b"HTTP/1.1 200"));
+
+    drop(second);
+    shutdown_tx.send(()).unwrap();
+    proxy_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -46,6 +46,13 @@ use tokio_util::io::ReaderStream;
 pub const HELLO_WORLD: &str = "Hello, World";
 pub const WORLD: Utf8Bytes = Utf8Bytes::from_static("world");
 
+fn install_rustls_crypto_provider() {
+    #[cfg(feature = "aws-lc-rs")]
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+    drop(rustls::crypto::ring::default_provider().install_default());
+}
+
 async fn test_server(req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     if hyper_tungstenite::is_upgrade_request(&req) {
         let (res, ws) = hyper_tungstenite::upgrade(req, None).unwrap();
@@ -165,6 +172,7 @@ pub fn plain_websocket_connector() -> tokio_tungstenite::Connector {
 }
 
 fn rustls_client_config() -> rustls::ClientConfig {
+    install_rustls_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
 
     for cert in rustls_native_certs::load_native_certs().unwrap() {
@@ -307,6 +315,7 @@ pub async fn start_noop_proxy(
 }
 
 pub fn build_client(proxy: &str) -> reqwest::Client {
+    install_rustls_crypto_provider();
     let proxy = reqwest::Proxy::all(proxy).unwrap();
     let ca_cert = Certificate::from_pem(include_bytes!("../../examples/ca/hudsucker.cer")).unwrap();
 

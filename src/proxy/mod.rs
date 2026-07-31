@@ -172,7 +172,7 @@ where
                     let connect_setup_timeout = self.connect_setup_timeout;
 
                     shutdown.spawn_task_fn(move |guard| async move {
-                        let _connection_permit = connection_permit;
+                        let connection_permit = connection_permit.map(Arc::new);
                         let conn = server.serve_connection_with_upgrades(
                             TokioIo::new(tcp),
                             service_fn(|req| {
@@ -184,6 +184,7 @@ where
                                     websocket_handler: websocket_handler.clone(),
                                 websocket_connector: websocket_connector.clone(),
                                 client_addr,
+                                connection_permit: connection_permit.clone(),
                                 shutdown_guard: guard.clone(),
                                 tunnel_unrecognized_connect,
                                 connect_setup_timeout,
