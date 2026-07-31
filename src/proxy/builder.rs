@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::rustls::{ClientConfig, crypto::CryptoProvider};
 use tokio_tungstenite::Connector;
 
@@ -31,6 +31,8 @@ pub enum Error {
     #[cfg(feature = "rustls-client")]
     #[error("{0}")]
     Rustls(#[from] tokio_rustls::rustls::Error),
+    #[error("maximum concurrent connections {configured} exceeds the runtime limit {limit}")]
+    MaxConcurrentConnectionsTooLarge { configured: usize, limit: usize },
 }
 
 /// A builder for creating a [`Proxy`].
@@ -418,6 +420,15 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
     where
         C: Connect + Clone,
     {
+        if let Some(maximum) = self.0.max_concurrent_connections
+            && maximum.get() > Semaphore::MAX_PERMITS
+        {
+            return Err(Error::MaxConcurrentConnectionsTooLarge {
+                configured: maximum.get(),
+                limit: Semaphore::MAX_PERMITS,
+            }
+            .into());
+        }
         Ok(Proxy {
             al: self.0.al,
             ca: Arc::new(self.0.ca),

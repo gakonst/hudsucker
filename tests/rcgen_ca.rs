@@ -31,6 +31,20 @@ fn build_ca() -> RcgenAuthority {
     RcgenAuthority::new(issuer, 1000, aws_lc_rs::default_provider())
 }
 
+#[test]
+fn rejects_a_connection_limit_above_the_runtime_capacity() {
+    let result = Proxy::builder()
+        .with_addr("127.0.0.1:0".parse().unwrap())
+        .with_ca(build_ca())
+        .with_http_connector(common::http_connector())
+        .with_max_concurrent_connections(
+            NonZeroUsize::new(tokio::sync::Semaphore::MAX_PERMITS + 1).unwrap(),
+        )
+        .build();
+
+    assert!(result.is_err());
+}
+
 #[derive(Clone)]
 struct BlockingHandler {
     started: Arc<Notify>,
