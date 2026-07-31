@@ -17,7 +17,7 @@ use hyper_util::{
     server::conn::auto::Builder as ServerBuilder,
 };
 use internal::InternalProxy;
-use std::{error::Error as StdError, num::NonZeroUsize, sync::Arc};
+use std::{error::Error as StdError, num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_graceful::Shutdown;
 use tokio_tungstenite::Connector;
@@ -81,6 +81,7 @@ pub struct Proxy<C, CA, H, W, F> {
     websocket_connector: Option<Connector>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
+    graceful_shutdown_timeout: Option<Duration>,
 }
 
 impl Proxy<(), (), (), (), ()> {
@@ -164,6 +165,7 @@ where
                     let http_handler = self.http_handler.clone();
                     let websocket_handler = self.websocket_handler.clone();
                     let websocket_connector = self.websocket_connector.clone();
+                    let graceful_shutdown_timeout = self.graceful_shutdown_timeout;
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let _connection_permit = connection_permit;
@@ -189,7 +191,20 @@ where
                             conn = conn.as_mut() => conn,
                             _ = guard.cancelled() => {
                                 conn.as_mut().graceful_shutdown();
-                                conn.await
+                                if let Some(timeout) = graceful_shutdown_timeout {
+                                    match tokio::time::timeout(timeout, conn).await {
+                                        Ok(result) => result,
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                ?timeout,
+                                                "Connection exceeded graceful shutdown timeout"
+                                            );
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    conn.await
+                                }
                             }
                         } {
                             error!(error = &err, "Error serving connection");

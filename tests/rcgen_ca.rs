@@ -1,9 +1,22 @@
 use hudsucker::{
+    Body,
+    HttpContext,
+    HttpHandler,
+    Proxy,
+    RequestOrResponse,
     certificate_authority::RcgenAuthority,
+    hyper::Request,
     rcgen::{Issuer, KeyPair},
     rustls::crypto::aws_lc_rs,
 };
-use std::sync::atomic::Ordering;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Notify,
+};
 
 mod common;
 
@@ -15,6 +28,68 @@ fn build_ca() -> RcgenAuthority {
         Issuer::from_ca_cert_pem(ca_cert, key_pair).expect("Failed to parse CA certificate");
 
     RcgenAuthority::new(issuer, 1000, aws_lc_rs::default_provider())
+}
+
+#[derive(Clone)]
+struct BlockingHandler {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl HttpHandler for BlockingHandler {
+    fn handle_request(
+        &mut self,
+        _context: &HttpContext,
+        request: Request<Body>,
+    ) -> impl Future<Output = RequestOrResponse> + Send {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        async move {
+            started.notify_one();
+            release.notified().await;
+            request.into()
+        }
+    }
+}
+
+#[tokio::test]
+async fn graceful_shutdown_timeout_closes_an_active_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let handler = BlockingHandler {
+        started: Arc::clone(&started),
+        release: Arc::new(Notify::new()),
+    };
+    let proxy = Proxy::builder()
+        .with_listener(listener)
+        .with_ca(build_ca())
+        .with_http_connector(common::http_connector())
+        .with_http_handler(handler)
+        .with_graceful_shutdown(async move {
+            shutdown_rx.await.unwrap_or_default();
+        })
+        .with_graceful_shutdown_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let proxy_task = tokio::spawn(proxy.start());
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
+        .await
+        .unwrap();
+    started.notified().await;
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), proxy_task)
+        .await
+        .expect("proxy shutdown must be bounded")
+        .unwrap()
+        .unwrap();
+
+    let mut byte = [0_u8; 1];
+    assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
 }
 
 #[tokio::test]

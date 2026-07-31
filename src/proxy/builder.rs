@@ -15,6 +15,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     sync::Arc,
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -150,6 +151,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     websocket_connector: None,
                     server: None,
                     graceful_shutdown: pending(),
+                    graceful_shutdown_timeout: None,
                 });
             }
         };
@@ -175,6 +177,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             websocket_connector: Some(Connector::Rustls(Arc::new(rustls_config))),
             server: None,
             graceful_shutdown: pending(),
+            graceful_shutdown_timeout: None,
         })
     }
 
@@ -200,6 +203,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     websocket_connector: None,
                     server: None,
                     graceful_shutdown: pending(),
+                    graceful_shutdown_timeout: None,
                 });
             }
         };
@@ -218,6 +222,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             websocket_connector: Some(Connector::NativeTls(tls_connector)),
             server: None,
             graceful_shutdown: pending(),
+            graceful_shutdown_timeout: None,
         })
     }
 
@@ -240,6 +245,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             websocket_connector: None,
             server: None,
             graceful_shutdown: pending(),
+            graceful_shutdown_timeout: None,
         })
     }
 }
@@ -256,6 +262,7 @@ pub struct WantsHandlers<CA, C, H, W, F> {
     websocket_connector: Option<Connector>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
+    graceful_shutdown_timeout: Option<Duration>,
 }
 
 impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
@@ -275,6 +282,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             websocket_connector: self.0.websocket_connector,
             server: self.0.server,
             graceful_shutdown: self.0.graceful_shutdown,
+            graceful_shutdown_timeout: self.0.graceful_shutdown_timeout,
         })
     }
 
@@ -294,6 +302,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             websocket_connector: self.0.websocket_connector,
             server: self.0.server,
             graceful_shutdown: self.0.graceful_shutdown,
+            graceful_shutdown_timeout: self.0.graceful_shutdown_timeout,
         })
     }
 
@@ -349,7 +358,18 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             websocket_connector: self.0.websocket_connector,
             server: self.0.server,
             graceful_shutdown,
+            graceful_shutdown_timeout: self.0.graceful_shutdown_timeout,
         })
+    }
+
+    /// Set the maximum time each accepted connection may take to drain after
+    /// graceful shutdown begins.
+    ///
+    /// Connections that remain active after the timeout are closed. By
+    /// default, the proxy waits indefinitely to preserve existing behavior.
+    pub fn with_graceful_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.0.graceful_shutdown_timeout = Some(timeout);
+        self
     }
 
     /// Build the proxy.
@@ -368,6 +388,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             websocket_connector: self.0.websocket_connector,
             server: self.0.server,
             graceful_shutdown: self.0.graceful_shutdown,
+            graceful_shutdown_timeout: self.0.graceful_shutdown_timeout,
         })
     }
 }
