@@ -27,7 +27,14 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ServerBuilder,
 };
-use std::{convert::Infallible, error::Error as StdError, io, net::SocketAddr, sync::Arc};
+use std::{
+    convert::Infallible,
+    error::Error as StdError,
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
 use tokio_graceful::ShutdownGuard;
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
@@ -80,6 +87,26 @@ fn spawn_with_trace<T: Send + Sync + 'static>(
     })
 }
 
+async fn await_connect_setup<F>(
+    timeout: Option<Duration>,
+    stage: &'static str,
+    future: F,
+) -> Option<F::Output>
+where
+    F: Future,
+{
+    match timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, future).await {
+            Ok(output) => Some(output),
+            Err(_) => {
+                warn!(?timeout, stage, "CONNECT setup stage timed out");
+                None
+            }
+        },
+        None => Some(future.await),
+    }
+}
+
 pub(crate) struct InternalProxy<C, CA, H, W> {
     pub ca: Arc<CA>,
     pub client: Client<C, Body>,
@@ -90,6 +117,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub client_addr: SocketAddr,
     pub shutdown_guard: ShutdownGuard,
     pub tunnel_unrecognized_connect: bool,
+    pub connect_setup_timeout: Option<Duration>,
 }
 
 impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
@@ -109,6 +137,7 @@ where
             client_addr: self.client_addr,
             shutdown_guard: self.shutdown_guard.clone(),
             tunnel_unrecognized_connect: self.tunnel_unrecognized_connect,
+            connect_setup_timeout: self.connect_setup_timeout,
         }
     }
 }
@@ -182,12 +211,31 @@ where
             Some(authority) => {
                 let span = info_span!("process_connect");
                 let shutdown_guard = self.shutdown_guard.clone();
+                let connect_setup_timeout = self.connect_setup_timeout;
                 let fut = async move {
-                    match hyper::upgrade::on(&mut req).await {
+                    let Some(upgrade) = await_connect_setup(
+                        connect_setup_timeout,
+                        "http_upgrade",
+                        hyper::upgrade::on(&mut req),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    match upgrade {
                         Ok(upgraded) => {
                             let mut upgraded = TokioIo::new(upgraded);
                             let mut buffer = [0; 4];
-                            if let Err(e) = upgraded.read_exact(&mut buffer).await {
+                            let Some(read) = await_connect_setup(
+                                connect_setup_timeout,
+                                "protocol_prefix",
+                                upgraded.read_exact(&mut buffer),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if let Err(e) = read {
                                 if !error_is_unexpected_eof(&e) {
                                     error!(
                                         error = &e as &dyn StdError,
@@ -200,11 +248,17 @@ where
                             let prefix = ArrayPrefix::new(buffer, buffer.len());
                             let mut upgraded = Rewind::new(prefix, upgraded);
 
-                            if self
-                                .http_handler
-                                .should_intercept_connect(&self.context(), &req)
-                                .await
-                            {
+                            let Some(intercept_connect) = await_connect_setup(
+                                connect_setup_timeout,
+                                "intercept_policy",
+                                self.http_handler
+                                    .should_intercept_connect(&self.context(), &req),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if intercept_connect {
                                 if buffer == *b"GET " {
                                     if let Err(e) = self
                                         .serve_stream(
@@ -221,12 +275,19 @@ where
                                 } else if buffer[..2] == *b"\x16\x03" {
                                     let upgraded = Tee::new(upgraded);
 
-                                    let start = match LazyConfigAcceptor::new(
-                                        tokio_rustls::rustls::server::Acceptor::default(),
-                                        upgraded,
+                                    let Some(client_hello) = await_connect_setup(
+                                        connect_setup_timeout,
+                                        "tls_client_hello",
+                                        LazyConfigAcceptor::new(
+                                            tokio_rustls::rustls::server::Acceptor::default(),
+                                            upgraded,
+                                        ),
                                     )
                                     .await
-                                    {
+                                    else {
+                                        return;
+                                    };
+                                    let start = match client_hello {
                                         Ok(start) => start,
                                         Err(e) => {
                                             error!(
@@ -237,22 +298,38 @@ where
                                         }
                                     };
 
-                                    if !self
-                                        .http_handler
-                                        .should_intercept_tls(&self.context(), start.client_hello())
+                                    let Some(intercept_tls) = await_connect_setup(
+                                        connect_setup_timeout,
+                                        "tls_intercept_policy",
+                                        self.http_handler.should_intercept_tls(
+                                            &self.context(),
+                                            start.client_hello(),
+                                        ),
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    if !intercept_tls {
+                                        let Some(origin) = await_connect_setup(
+                                            connect_setup_timeout,
+                                            "origin_connect",
+                                            TcpStream::connect(authority.as_ref()),
+                                        )
                                         .await
-                                    {
-                                        let mut server =
-                                            match TcpStream::connect(authority.as_ref()).await {
-                                                Ok(server) => server,
-                                                Err(e) => {
-                                                    error!(
-                                                        error = &e as &dyn StdError,
-                                                        "Failed to connect to {}", authority
-                                                    );
-                                                    return;
-                                                }
-                                            };
+                                        else {
+                                            return;
+                                        };
+                                        let mut server = match origin {
+                                            Ok(server) => server,
+                                            Err(e) => {
+                                                error!(
+                                                    error = &e as &dyn StdError,
+                                                    "Failed to connect to {}", authority
+                                                );
+                                                return;
+                                            }
+                                        };
 
                                         if let Err(e) = tokio::io::copy_bidirectional(
                                             &mut start.io.rewind(),
@@ -269,26 +346,39 @@ where
                                         return;
                                     }
 
-                                    let server_config = self
-                                        .ca
-                                        .gen_server_config(
-                                            start
-                                                .client_hello()
-                                                .server_name()
-                                                .and_then(|name| Authority::try_from(name).ok())
-                                                .as_ref()
-                                                .unwrap_or(&authority),
-                                        )
-                                        .instrument(info_span!("gen_server_config"))
-                                        .await;
-
-                                    let stream = match StartHandshake::from_parts(
-                                        start.accepted,
-                                        start.io.into_inner(),
+                                    let Some(server_config) = await_connect_setup(
+                                        connect_setup_timeout,
+                                        "certificate_generation",
+                                        self.ca
+                                            .gen_server_config(
+                                                start
+                                                    .client_hello()
+                                                    .server_name()
+                                                    .and_then(|name| Authority::try_from(name).ok())
+                                                    .as_ref()
+                                                    .unwrap_or(&authority),
+                                            )
+                                            .instrument(info_span!("gen_server_config")),
                                     )
-                                    .into_stream(server_config)
                                     .await
-                                    {
+                                    else {
+                                        return;
+                                    };
+
+                                    let Some(handshake) = await_connect_setup(
+                                        connect_setup_timeout,
+                                        "tls_handshake",
+                                        StartHandshake::from_parts(
+                                            start.accepted,
+                                            start.io.into_inner(),
+                                        )
+                                        .into_stream(server_config),
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    let stream = match handshake {
                                         Ok(stream) => TokioIo::new(stream),
                                         Err(e) => {
                                             error!(
@@ -321,7 +411,16 @@ where
                                 }
                             }
 
-                            let mut server = match TcpStream::connect(authority.as_ref()).await {
+                            let Some(origin) = await_connect_setup(
+                                connect_setup_timeout,
+                                "origin_connect",
+                                TcpStream::connect(authority.as_ref()),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let mut server = match origin {
                                 Ok(server) => server,
                                 Err(e) => {
                                     error!(
@@ -545,6 +644,7 @@ mod tests {
             client_addr: "127.0.0.1:8080".parse().unwrap(),
             shutdown_guard: tokio_graceful::Shutdown::no_signal().guard(),
             tunnel_unrecognized_connect: true,
+            connect_setup_timeout: None,
         }
     }
 

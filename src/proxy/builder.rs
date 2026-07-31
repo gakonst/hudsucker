@@ -145,6 +145,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     ca: self.0.ca,
                     max_concurrent_connections: None,
                     tunnel_unrecognized_connect: true,
+                    connect_setup_timeout: None,
                     http_connector: Err(Error::from(e)),
                     client: None,
                     http_handler: NoopHandler::new(),
@@ -172,6 +173,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             ca: self.0.ca,
             max_concurrent_connections: None,
             tunnel_unrecognized_connect: true,
+            connect_setup_timeout: None,
             http_connector: Ok(https),
             client: None,
             http_handler: NoopHandler::new(),
@@ -199,6 +201,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     ca: self.0.ca,
                     max_concurrent_connections: None,
                     tunnel_unrecognized_connect: true,
+                    connect_setup_timeout: None,
                     http_connector: Err(Error::from(e)),
                     client: None,
                     http_handler: NoopHandler::new(),
@@ -219,6 +222,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             ca: self.0.ca,
             max_concurrent_connections: None,
             tunnel_unrecognized_connect: true,
+            connect_setup_timeout: None,
             http_connector: Ok(https),
             client: None,
             http_handler: NoopHandler::new(),
@@ -243,6 +247,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             ca: self.0.ca,
             max_concurrent_connections: None,
             tunnel_unrecognized_connect: true,
+            connect_setup_timeout: None,
             http_connector: Ok(connector),
             client: None,
             http_handler: NoopHandler::new(),
@@ -261,6 +266,7 @@ pub struct WantsHandlers<CA, C, H, W, F> {
     ca: CA,
     max_concurrent_connections: Option<NonZeroUsize>,
     tunnel_unrecognized_connect: bool,
+    connect_setup_timeout: Option<Duration>,
     http_connector: Result<C, Error>,
     client: Option<ClientBuilder>,
     http_handler: H,
@@ -282,6 +288,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             ca: self.0.ca,
             max_concurrent_connections: self.0.max_concurrent_connections,
             tunnel_unrecognized_connect: self.0.tunnel_unrecognized_connect,
+            connect_setup_timeout: self.0.connect_setup_timeout,
             http_connector: self.0.http_connector,
             client: self.0.client,
             http_handler,
@@ -303,6 +310,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             ca: self.0.ca,
             max_concurrent_connections: self.0.max_concurrent_connections,
             tunnel_unrecognized_connect: self.0.tunnel_unrecognized_connect,
+            connect_setup_timeout: self.0.connect_setup_timeout,
             http_connector: self.0.http_connector,
             client: self.0.client,
             http_handler: self.0.http_handler,
@@ -362,6 +370,17 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
         })
     }
 
+    /// Set the maximum time for each intercepted CONNECT setup stage.
+    ///
+    /// The bound applies while waiting for the upgraded stream, protocol
+    /// prefix, TLS client hello, TLS handshake, or origin TCP connection. It
+    /// does not limit an established HTTP or TCP stream. By default, setup
+    /// waits indefinitely to preserve existing behavior.
+    pub fn with_connect_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.0.connect_setup_timeout = Some(timeout);
+        self
+    }
+
     /// Set a future that when ready will gracefully shutdown the proxy server.
     pub fn with_graceful_shutdown<F2: Future<Output = ()> + Send + 'static>(
         self,
@@ -372,6 +391,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             ca: self.0.ca,
             max_concurrent_connections: self.0.max_concurrent_connections,
             tunnel_unrecognized_connect: self.0.tunnel_unrecognized_connect,
+            connect_setup_timeout: self.0.connect_setup_timeout,
             http_connector: self.0.http_connector,
             client: self.0.client,
             http_handler: self.0.http_handler,
@@ -403,6 +423,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
             ca: Arc::new(self.0.ca),
             max_concurrent_connections: self.0.max_concurrent_connections,
             tunnel_unrecognized_connect: self.0.tunnel_unrecognized_connect,
+            connect_setup_timeout: self.0.connect_setup_timeout,
             http_connector: self.0.http_connector?,
             client: self.0.client,
             http_handler: self.0.http_handler,
