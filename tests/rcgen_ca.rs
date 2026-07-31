@@ -93,6 +93,55 @@ async fn graceful_shutdown_timeout_closes_an_active_connection() {
 }
 
 #[tokio::test]
+async fn graceful_shutdown_closes_a_detached_connect_tunnel() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_address = remote_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let proxy = Proxy::builder()
+        .with_listener(listener)
+        .with_ca(build_ca())
+        .with_http_connector(common::http_connector())
+        .with_graceful_shutdown(async move {
+            shutdown_rx.await.unwrap_or_default();
+        })
+        .with_graceful_shutdown_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let proxy_task = tokio::spawn(proxy.start());
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!("CONNECT {remote_address} HTTP/1.1\r\nHost: {remote_address}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response_head = Vec::new();
+    while !response_head.ends_with(b"\r\n\r\n") {
+        response_head.push(client.read_u8().await.unwrap());
+    }
+    assert!(response_head.starts_with(b"HTTP/1.1 200"));
+    client.write_all(b"PING").await.unwrap();
+    let (mut remote, _) = remote_listener.accept().await.unwrap();
+    let mut ping = [0_u8; 4];
+    remote.read_exact(&mut ping).await.unwrap();
+    assert_eq!(&ping, b"PING");
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), proxy_task)
+        .await
+        .expect("proxy shutdown must include CONNECT tunnels")
+        .unwrap()
+        .unwrap();
+
+    let mut byte = [0_u8; 1];
+    assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(remote.read(&mut byte).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn https_rustls() {
     let (proxy_addr, handler, stop_proxy) = common::start_proxy(
         build_ca(),

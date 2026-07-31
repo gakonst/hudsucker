@@ -29,6 +29,7 @@ use hyper_util::{
 };
 use std::{convert::Infallible, error::Error as StdError, io, net::SocketAddr, sync::Arc};
 use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
+use tokio_graceful::ShutdownGuard;
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
     Connector,
@@ -67,10 +68,16 @@ fn error_is_unexpected_eof(err: &(dyn StdError + 'static)) -> bool {
 }
 
 fn spawn_with_trace<T: Send + Sync + 'static>(
+    shutdown_guard: ShutdownGuard,
     fut: impl Future<Output = T> + Send + 'static,
     span: Span,
-) -> JoinHandle<T> {
-    tokio::spawn(fut.instrument(span))
+) -> JoinHandle<Option<T>> {
+    shutdown_guard.into_spawn_task_fn(move |shutdown_guard| async move {
+        tokio::select! {
+            output = fut.instrument(span) => Some(output),
+            _ = shutdown_guard.cancelled() => None,
+        }
+    })
 }
 
 pub(crate) struct InternalProxy<C, CA, H, W> {
@@ -81,6 +88,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub websocket_handler: W,
     pub websocket_connector: Option<Connector>,
     pub client_addr: SocketAddr,
+    pub shutdown_guard: ShutdownGuard,
 }
 
 impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
@@ -98,6 +106,7 @@ where
             websocket_handler: self.websocket_handler.clone(),
             websocket_connector: self.websocket_connector.clone(),
             client_addr: self.client_addr,
+            shutdown_guard: self.shutdown_guard.clone(),
         }
     }
 }
@@ -170,6 +179,7 @@ where
         match req.uri().authority().cloned() {
             Some(authority) => {
                 let span = info_span!("process_connect");
+                let shutdown_guard = self.shutdown_guard.clone();
                 let fut = async move {
                     match hyper::upgrade::on(&mut req).await {
                         Ok(upgraded) => {
@@ -331,7 +341,7 @@ where
                     };
                 };
 
-                spawn_with_trace(fut, span);
+                spawn_with_trace(shutdown_guard, fut, span);
                 Response::new(Body::empty())
             }
             None => bad_request(),
@@ -366,6 +376,7 @@ where
         match hyper_tungstenite::upgrade(&mut req, None) {
             Ok((res, websocket)) => {
                 let span = info_span!("websocket");
+                let shutdown_guard = self.shutdown_guard.clone();
                 let fut = async move {
                     match websocket.await {
                         Ok(ws) => {
@@ -382,7 +393,7 @@ where
                     }
                 };
 
-                spawn_with_trace(fut, span);
+                spawn_with_trace(shutdown_guard, fut, span);
                 res.map(Body::from)
             }
             Err(_) => bad_request(),
@@ -412,11 +423,15 @@ where
         let (server_sink, server_stream) = server_socket.split();
         let (client_sink, client_stream) = client_socket.split();
 
+        let server_to_client_guard = self.shutdown_guard.clone();
+        let client_to_server_guard = self.shutdown_guard.clone();
+
         let InternalProxy {
             websocket_handler, ..
         } = self;
 
         spawn_message_forwarder(
+            server_to_client_guard,
             server_stream,
             client_sink,
             websocket_handler.clone(),
@@ -427,6 +442,7 @@ where
         );
 
         spawn_message_forwarder(
+            client_to_server_guard,
             client_stream,
             server_sink,
             websocket_handler,
@@ -474,6 +490,7 @@ where
 }
 
 fn spawn_message_forwarder(
+    shutdown_guard: ShutdownGuard,
     stream: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin + Send + 'static,
     sink: impl Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
     handler: impl WebSocketHandler,
@@ -481,7 +498,7 @@ fn spawn_message_forwarder(
 ) {
     let span = info_span!("message_forwarder", context = ?ctx);
     let fut = handler.handle_websocket(ctx, stream, sink);
-    spawn_with_trace(fut, span);
+    spawn_with_trace(shutdown_guard, fut, span);
 }
 
 #[instrument(skip_all)]
@@ -522,6 +539,7 @@ mod tests {
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
+            shutdown_guard: tokio_graceful::Shutdown::no_signal().guard(),
         }
     }
 

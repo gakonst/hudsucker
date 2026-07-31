@@ -178,9 +178,10 @@ where
                                     server: server.clone(),
                                     http_handler: http_handler.clone(),
                                     websocket_handler: websocket_handler.clone(),
-                                    websocket_connector: websocket_connector.clone(),
-                                    client_addr,
-                                }
+                                websocket_connector: websocket_connector.clone(),
+                                client_addr,
+                                shutdown_guard: guard.clone(),
+                            }
                                 .proxy(req)
                             }),
                         );
