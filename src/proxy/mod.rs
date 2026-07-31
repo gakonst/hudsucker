@@ -74,6 +74,7 @@ pub struct Proxy<C, CA, H, W, F> {
     al: AddrOrListener,
     ca: Arc<CA>,
     max_concurrent_connections: Option<NonZeroUsize>,
+    tunnel_unrecognized_connect: bool,
     http_connector: C,
     client: Option<ClientBuilder>,
     http_handler: H,
@@ -166,6 +167,7 @@ where
                     let websocket_handler = self.websocket_handler.clone();
                     let websocket_connector = self.websocket_connector.clone();
                     let graceful_shutdown_timeout = self.graceful_shutdown_timeout;
+                    let tunnel_unrecognized_connect = self.tunnel_unrecognized_connect;
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let _connection_permit = connection_permit;
@@ -181,6 +183,7 @@ where
                                 websocket_connector: websocket_connector.clone(),
                                 client_addr,
                                 shutdown_guard: guard.clone(),
+                                tunnel_unrecognized_connect,
                             }
                                 .proxy(req)
                             }),

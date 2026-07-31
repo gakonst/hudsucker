@@ -89,6 +89,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub websocket_connector: Option<Connector>,
     pub client_addr: SocketAddr,
     pub shutdown_guard: ShutdownGuard,
+    pub tunnel_unrecognized_connect: bool,
 }
 
 impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
@@ -107,6 +108,7 @@ where
             websocket_connector: self.websocket_connector.clone(),
             client_addr: self.client_addr,
             shutdown_guard: self.shutdown_guard.clone(),
+            tunnel_unrecognized_connect: self.tunnel_unrecognized_connect,
         }
     }
 }
@@ -185,18 +187,17 @@ where
                         Ok(upgraded) => {
                             let mut upgraded = TokioIo::new(upgraded);
                             let mut buffer = [0; 4];
-                            let bytes_read = match upgraded.read(&mut buffer).await {
-                                Ok(bytes_read) => bytes_read,
-                                Err(e) => {
+                            if let Err(e) = upgraded.read_exact(&mut buffer).await {
+                                if !error_is_unexpected_eof(&e) {
                                     error!(
                                         error = &e as &dyn StdError,
                                         "Failed to read from upgraded connection"
                                     );
-                                    return;
                                 }
-                            };
+                                return;
+                            }
 
-                            let prefix = ArrayPrefix::new(buffer, bytes_read);
+                            let prefix = ArrayPrefix::new(buffer, buffer.len());
                             let mut upgraded = Rewind::new(prefix, upgraded);
 
                             if self
@@ -312,8 +313,11 @@ where
                                 } else {
                                     warn!(
                                         "Unknown protocol, read '{:02X?}' from upgraded connection",
-                                        &buffer[..bytes_read]
+                                        buffer
                                     );
+                                    if !self.tunnel_unrecognized_connect {
+                                        return;
+                                    }
                                 }
                             }
 
@@ -540,6 +544,7 @@ mod tests {
             websocket_connector: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
             shutdown_guard: tokio_graceful::Shutdown::no_signal().guard(),
+            tunnel_unrecognized_connect: true,
         }
     }
 
